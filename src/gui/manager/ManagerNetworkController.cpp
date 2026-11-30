@@ -331,6 +331,7 @@ void ManagerNetworkController::addDiscoveryScanPort(
 void ManagerNetworkController::scanNodes()
 {
     start();
+    checkOfflineNodes();
     if (m_pScanSocket->state() != QAbstractSocket::BoundState)
     {
         emit logMessage(QStringLiteral("扫描未执行：发现Socket不可用"));
@@ -995,9 +996,34 @@ void ManagerNetworkController::sendStatusRequest(
 
 void ManagerNetworkController::checkOfflineNodes()
 {
-    bool bChanged = false;
-    for (const std::shared_ptr<EndpointState>& ptrEndpoint : m_mapEndpoints)
+    const qint64 nNowMilliseconds = QDateTime::currentMSecsSinceEpoch();
+    bool         bChanged = false;
+    auto         itEndpoint = m_mapEndpoints.begin();
+    while (itEndpoint != m_mapEndpoints.end())
     {
+        const std::shared_ptr<EndpointState> ptrEndpoint = itEndpoint.value();
+        if (nNowMilliseconds - ptrEndpoint->nLastPresenceMilliseconds
+            >= m_durOfflineTimeout.count())
+        {
+            if (ptrEndpoint->pSocket != nullptr)
+            {
+                // 先解除关联，避免abort()同步回调在移除节点前刷新列表。
+                QTcpSocket* pSocket = ptrEndpoint->pSocket;
+                ptrEndpoint->pSocket = nullptr;
+                pSocket->abort();
+                pSocket->deleteLater();
+            }
+
+            ptrEndpoint->decStream.reset();
+            ptrEndpoint->optFileUpload.reset();
+            itEndpoint = m_mapEndpoints.erase(itEndpoint);
+            bChanged = true;
+            emit logMessage(QStringLiteral("节点 %1 在线消息超时，已从发现列表移除")
+                .arg(ptrEndpoint->strNodeName));
+            continue;
+        }
+
+        ++itEndpoint;
         if (ptrEndpoint->stateConnection == ManagerConnectionState::Disconnected)
         {
             continue;
@@ -1008,9 +1034,14 @@ void ManagerNetworkController::checkOfflineNodes()
         {
             if (ptrEndpoint->pSocket != nullptr)
             {
-                ptrEndpoint->pSocket->abort();
+                QTcpSocket* pSocket = ptrEndpoint->pSocket;
+                ptrEndpoint->pSocket = nullptr;
+                pSocket->abort();
+                pSocket->deleteLater();
             }
 
+            ptrEndpoint->decStream.reset();
+            ptrEndpoint->optFileUpload.reset();
             ptrEndpoint->stateConnection = ManagerConnectionState::Disconnected;
             ptrEndpoint->bSenderRunning = false;
             ptrEndpoint->bReceiverRunning = false;
@@ -1026,11 +1057,7 @@ void ManagerNetworkController::checkOfflineNodes()
         }
     }
 
-    if (bChanged)
-    {
-        emit nodesChanged();
-    }
-    else if (!m_mapEndpoints.isEmpty())
+    if (bChanged || !m_mapEndpoints.isEmpty())
     {
         emit nodesChanged();
     }

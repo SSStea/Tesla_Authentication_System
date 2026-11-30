@@ -768,6 +768,7 @@ QWidget* ManagerMainWindow::pCreateStagePlaceholder(
 void ManagerMainWindow::refreshNodeTables()
 {
     const QVector<ManagerNodeSnapshot> vecSnapshots = m_ctlNetwork.vecNodeSnapshots();
+    QSet<QString>                     setConnectedEndpoints;
     m_pNodeTable->blockSignals(true);
     m_pNodeTable->setRowCount(0);
 
@@ -795,7 +796,10 @@ void ManagerMainWindow::refreshNodeTables()
         {
             pSenderItem->setCheckState(Qt::Unchecked);
             pSenderItem->setFlags(pSenderItem->flags() & ~Qt::ItemIsEnabled);
-            m_setSelectedSenderEndpoints.remove(snpNode.strEndpointKey());
+        }
+        else
+        {
+            setConnectedEndpoints.insert(snpNode.strEndpointKey());
         }
 
         m_pNodeTable->setItem(nRow, 0, pSenderItem);
@@ -829,6 +833,7 @@ void ManagerMainWindow::refreshNodeTables()
         m_pNodeTable->setItem(nRow, 6, pReadOnlyItem(strHeartbeat));
     }
 
+    m_setSelectedSenderEndpoints.intersect(setConnectedEndpoints);
     m_pNodeTable->blockSignals(false);
     refreshFaultControls();
 }

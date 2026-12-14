@@ -12,6 +12,7 @@
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QSpinBox>
 #include <QSignalBlocker>
 #include <QStyledItemDelegate>
@@ -221,6 +222,7 @@ QWidget* AttackTestMainWindow::pCreateDatagramPage()
     m_pDatagramTable->verticalHeader()->setVisible(false);
     m_pDatagramTable->setSelectionBehavior(QAbstractItemView::SelectRows);
     m_pDatagramTable->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_pDatagramTable->setVerticalScrollMode(QAbstractItemView::ScrollPerItem);
     m_pDatagramTable->setAlternatingRowColors(true);
     pLayout->addWidget(m_pDatagramTable, 1);
 
@@ -359,24 +361,40 @@ void AttackTestMainWindow::refreshRecords()
         return;
     }
 
-    m_bRecordRefreshPending = false;
-    QTableWidgetItem* pSelectedIdItem = m_pDatagramTable->currentRow() >= 0
-        ? m_pDatagramTable->item(m_pDatagramTable->currentRow(), 0)
-        : nullptr;
-    const qulonglong u64SelectedRecordId = pSelectedIdItem == nullptr
-        ? 0
-        : pSelectedIdItem->data(Qt::UserRole).toULongLong();
     const QVector<AttackDatagramRecord> vecRecords =
         m_ctlNetwork.vecRecordSnapshot();
+    const int nRecordCount = static_cast<int>(vecRecords.size());
+    const int nTopRow = m_pDatagramTable->verticalScrollBar()->value();
 
     m_bRefreshingRecords = true;
-    m_pDatagramTable->setRowCount(vecRecords.size());
-    int nSelectedRow = -1;
-    for (qsizetype nIndex = 0; nIndex < vecRecords.size(); ++nIndex)
+    // 缓存满后只移除已淘汰的行，保留其余行及选中状态。
+    int nRemovedRows = 0;
+    while (nRemovedRows < m_pDatagramTable->rowCount())
     {
-        const AttackDatagramRecord& recDatagram =
-            vecRecords[vecRecords.size() - 1 - nIndex];
-        const int nRow = static_cast<int>(nIndex);
+        const qulonglong u64RecordId = m_pDatagramTable->item(nRemovedRows, 0)
+            ->data(Qt::UserRole).toULongLong();
+        if (!vecRecords.isEmpty() && u64RecordId == vecRecords.first().u64RecordId())
+        {
+            break;
+        }
+        m_mapEditedMessages.remove(u64RecordId);
+        ++nRemovedRows;
+    }
+    if (nRemovedRows > 0)
+    {
+        if (m_pDatagramTable->currentRow() < nRemovedRows)
+        {
+            m_pDatagramTable->setCurrentItem(nullptr);
+        }
+        m_pDatagramTable->model()->removeRows(0, nRemovedRows);
+        m_pDatagramTable->verticalScrollBar()->setValue(nTopRow - nRemovedRows);
+    }
+
+    const int nExistingRows = m_pDatagramTable->rowCount();
+    m_pDatagramTable->setRowCount(nRecordCount);
+    for (int nRow = nExistingRows; nRow < nRecordCount; ++nRow)
+    {
+        const AttackDatagramRecord& recDatagram = vecRecords[nRow];
         QTableWidgetItem* pTimeItem = pReadOnlyItem(
             QDateTime::fromMSecsSinceEpoch(
                 static_cast<qint64>(
@@ -394,7 +412,15 @@ void AttackTestMainWindow::refreshRecords()
             1,
             pReadOnlyItem(recDatagram.strSenderAddress())
         );
+    }
 
+    // 切换模式、补齐显示信息或结束延迟刷新时，已有行的 Message 也可能变化。
+    const int nFirstRow = m_bRecordRefreshPending || nExistingRows == nRecordCount
+        ? 0 : nExistingRows;
+    m_bRecordRefreshPending = false;
+    for (int nRow = nFirstRow; nRow < nRecordCount; ++nRow)
+    {
+        const AttackDatagramRecord& recDatagram = vecRecords[nRow];
         const qulonglong u64RecordId = recDatagram.u64RecordId();
         const QString strMessage = m_mapEditedMessages.contains(u64RecordId)
             ? m_mapEditedMessages.value(u64RecordId)
@@ -427,14 +453,6 @@ void AttackTestMainWindow::refreshRecords()
             );
         }
         m_pDatagramTable->setItem(nRow, 2, pMessageItem);
-        if (u64RecordId == u64SelectedRecordId)
-        {
-            nSelectedRow = nRow;
-        }
-    }
-    if (nSelectedRow >= 0)
-    {
-        m_pDatagramTable->selectRow(nSelectedRow);
     }
     m_bRefreshingRecords = false;
 }

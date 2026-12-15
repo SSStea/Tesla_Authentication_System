@@ -37,6 +37,7 @@ public:
     std::uint32_t u32OriginalPacketIndex() const noexcept;
     const QByteArray& arrDatagram() const noexcept;
     QString strMessageHex() const;
+    // 0 表示尚未收到有效长度，32 表示已确认整块都是数据。
     std::uint32_t u32MessageByteCount() const noexcept;
     void setMessageByteCount(std::uint32_t u32MessageByteCount) noexcept;
 
@@ -48,7 +49,7 @@ private:
     std::uint32_t m_u32OriginalIntervalIndex;
     std::uint32_t m_u32OriginalPacketIndex;
     QByteArray    m_arrDatagram;
-    std::uint32_t m_u32MessageByteCount{32U};
+    std::uint32_t m_u32MessageByteCount{0};
 };
 
 /** @brief 独立完成组播监听、报文副本广播和后台节点发现。 */

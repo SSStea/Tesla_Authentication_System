@@ -253,7 +253,7 @@ void AttackTestNetworkController::stop() noexcept
     m_mapDisplayContexts.clear();
     for (AttackDatagramRecord& recDatagram : m_vecRecords)
     {
-        recDatagram.setMessageByteCount(MESSAGE_SIZE);
+        recDatagram.setMessageByteCount(0);
     }
     m_adrManagerAddress.clear();
     m_u16ManagerPort = 0;
@@ -455,6 +455,12 @@ void AttackTestNetworkController::processDiscoveryDatagrams()
                 m_u64RoundFirstDatagramTimestampMilliseconds = 0;
                 emit roundChanged();
                 emit recordsChanged();
+
+                // 换轮会清空上次心跳带回的显示长度，立即向已发现的 Manager 补取。
+                if (!m_adrManagerAddress.isNull())
+                {
+                    sendHeartbeat();
+                }
             }
             continue;
         }
@@ -529,17 +535,24 @@ void AttackTestNetworkController::processDisplayContextDatagrams()
             m_mapDisplayContexts.erase(m_mapDisplayContexts.begin());
         }
 
+        const QString strSenderIp = QString::fromStdString(pContext->strSenderIp());
+        int           nUpdatedRows = 0;
         for (AttackDatagramRecord& recDatagram : m_vecRecords)
         {
             if (recDatagram.u64ChainId() == pContext->u64ChainId()
-                && recDatagram.strSenderAddress().toStdString() == pContext->strSenderIp())
+                && recDatagram.strSenderAddress() == strSenderIp)
             {
                 recDatagram.setMessageByteCount(
                     pContext->u32MessageByteCount(recDatagram.u32OriginalPacketIndex())
                 );
-                bChanged = true;
+                ++nUpdatedRows;
             }
         }
+        bChanged = bChanged || nUpdatedRows > 0;
+        emit logMessage(QStringLiteral(
+            "收到 Message 长度信息，Sender %1，chainId=%2，载荷 %3 字节，匹配已有报文 %4 条")
+            .arg(strSenderIp).arg(pContext->u64ChainId())
+            .arg(pContext->u64PayloadByteCount()).arg(nUpdatedRows));
     }
 
     if (bChanged)
@@ -551,6 +564,7 @@ void AttackTestNetworkController::processDisplayContextDatagrams()
 void AttackTestNetworkController::processMulticastDatagrams()
 {
     bool bChanged = false;
+    bool bRequestDisplayContext = false;
     while (m_pMulticastSocket->hasPendingDatagrams())
     {
         QHostAddress adrSource;
@@ -569,7 +583,9 @@ void AttackTestNetworkController::processMulticastDatagrams()
         {
             continue;
         }
-        if (adrSource.toString() == m_strLocalIpv4Address
+
+        const QString strSenderIp = adrSource.toString();
+        if (strSenderIp == m_strLocalIpv4Address
             && u16SourcePort == m_pBroadcastSocket->localPort())
         {
             continue;
@@ -590,12 +606,10 @@ void AttackTestNetworkController::processMulticastDatagrams()
             continue;
         }
 
-        const std::uint64_t u64CaptureTimestampMilliseconds =
-            u64NowMilliseconds();
-        const qulonglong u64ChainId = static_cast<qulonglong>(
-            hdrPacket.u64ChainId()
-        );
-        if (!m_setCurrentRoundChainIds.contains(u64ChainId))
+        const std::uint64_t u64CaptureTimestampMilliseconds = u64NowMilliseconds();
+        const qulonglong    u64ChainId = hdrPacket.u64ChainId();
+        const bool          bNewChain = !m_setCurrentRoundChainIds.contains(u64ChainId);
+        if (bNewChain)
         {
             const bool bStartsNewRound =
                 !m_setCurrentRoundChainIds.isEmpty()
@@ -622,14 +636,14 @@ void AttackTestNetworkController::processMulticastDatagrams()
         m_vecRecords.emplaceBack(
             m_u64NextRecordId++,
             u64CaptureTimestampMilliseconds,
-            adrSource.toString(),
+            strSenderIp,
             hdrPacket.u64ChainId(),
             hdrPacket.u32IntervalIndex(),
             hdrPacket.u32PacketIndex(),
             arrDatagram
         );
         const auto itrContext = m_mapDisplayContexts.find(std::make_pair(
-            adrSource.toString().toStdString(), hdrPacket.u64ChainId()
+            strSenderIp.toStdString(), hdrPacket.u64ChainId()
         ));
         if (itrContext != m_mapDisplayContexts.end())
         {
@@ -637,6 +651,13 @@ void AttackTestNetworkController::processMulticastDatagrams()
                 itrContext->second.u32MessageByteCount(hdrPacket.u32PacketIndex())
             );
         }
+        else if (bNewChain)
+        {
+            bRequestDisplayContext = true;
+            emit logMessage(QStringLiteral("等待 Message 长度信息，Sender %1，chainId=%2")
+                .arg(strSenderIp).arg(u64ChainId));
+        }
+
         if (m_vecRecords.size() > MAXIMUM_RECORD_COUNT)
         {
             m_vecRecords.removeFirst();
@@ -644,6 +665,11 @@ void AttackTestNetworkController::processMulticastDatagrams()
         bChanged = true;
     }
 
+    // 未收到换轮通知时，同一批首次出现的链共用一次请求。
+    if (bRequestDisplayContext && !m_adrManagerAddress.isNull())
+    {
+        sendHeartbeat();
+    }
     if (bChanged)
     {
         emit recordsChanged();

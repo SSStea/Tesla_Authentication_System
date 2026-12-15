@@ -14,17 +14,73 @@
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSpinBox>
-#include <QSignalBlocker>
 #include <QStyledItemDelegate>
 #include <QStatusBar>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTableWidgetItem>
-#include <QTimer>
 #include <QVBoxLayout>
 
 namespace
 {
+QString strMessagePreview(
+    const QString& strFullHex,
+    std::uint32_t u32MessageByteCount
+)
+{
+    const QByteArray arrMessage = QByteArray::fromHex(strFullHex.toLatin1());
+
+    // 长度未到时，只预览可读的 UTF-8 文本。推测的长度不写回记录。
+    if (u32MessageByteCount == 0)
+    {
+        const qsizetype nTextBytes = arrMessage.indexOf('\0');
+        if (nTextBytes <= 0)
+        {
+            return strFullHex;
+        }
+
+        const QByteArray arrText = arrMessage.first(nTextBytes);
+        if (!arrText.isValidUtf8())
+        {
+            return strFullHex;
+        }
+        for (const uint uCodePoint : QString::fromUtf8(arrText).toUcs4())
+        {
+            if (!QChar::isPrint(uCodePoint) && !QChar::isSpace(uCodePoint))
+            {
+                return strFullHex;
+            }
+        }
+        u32MessageByteCount = static_cast<std::uint32_t>(nTextBytes);
+    }
+
+    const qsizetype nDisplayBytes = tesla::gui::nMessageDisplayByteCount(
+        arrMessage, u32MessageByteCount
+    );
+    return strFullHex.left(nDisplayBytes * 2);
+}
+
+QString strMessageToolTip(
+    const QString& strFullHex,
+    const QString& strVisibleHex,
+    std::uint32_t u32MessageByteCount
+)
+{
+    const qsizetype nHiddenBytes = (strFullHex.size() - strVisibleHex.size()) / 2;
+    if (nHiddenBytes > 0)
+    {
+        return (u32MessageByteCount == 0
+            ? QStringLiteral("长度待确认，按文本预览折叠了末尾 %1 字节的零。完整 Message：%2")
+            : QStringLiteral("已隐藏 %1 字节尾部补零。完整 Message：%2"))
+            .arg(nHiddenBytes).arg(strFullHex);
+    }
+    if (u32MessageByteCount > 0 && u32MessageByteCount < tesla::protocol::BINARY_BLOCK_SIZE)
+    {
+        return QStringLiteral("填充区存在非零字节，已展开完整 Message：%1").arg(strFullHex);
+    }
+    return strFullHex;
+}
+
 class MessageEditDelegate final : public QStyledItemDelegate
 {
 public:
@@ -35,10 +91,12 @@ public:
 
     void setEditorData(QWidget* pEditor, const QModelIndex& idxMessage) const override
     {
-        // 编辑始终使用完整32B，不从折叠后的显示字符串重建报文。
-        qobject_cast<QLineEdit*>(pEditor)->setText(
-            idxMessage.data(Qt::UserRole).toString()
-        );
+        const QString strVisibleHex = idxMessage.data(Qt::DisplayRole).toString();
+        QLineEdit*    pLineEdit = qobject_cast<QLineEdit*>(pEditor);
+        pLineEdit->setInputMask(QStringLiteral(">") + QString(strVisibleHex.size(), 'H'));
+        pLineEdit->setText(strVisibleHex);
+        pLineEdit->setToolTip(QStringLiteral("请保留 %1 个十六进制字符，填充区无需编辑。")
+            .arg(strVisibleHex.size()));
     }
 
     void setModelData(
@@ -47,32 +105,25 @@ public:
         const QModelIndex& idxMessage
     ) const override
     {
-        const QString strFullHex = qobject_cast<QLineEdit*>(pEditor)
-            ->text().trimmed().toUpper();
-        const QByteArray arrMessage = QByteArray::fromHex(strFullHex.toLatin1());
-        const qsizetype nDisplayByteCount = tesla::gui::nMessageDisplayByteCount(
-            arrMessage, idxMessage.data(Qt::UserRole + 1).toUInt()
-        );
-        const QString strToolTip =
-            nDisplayByteCount == arrMessage.size()
-                && idxMessage.data(Qt::UserRole + 1).toUInt() < arrMessage.size()
-            ? QStringLiteral("填充区存在非零字节，已展开完整Message：%1").arg(strFullHex)
-            : strFullHex;
+        const QLineEdit* pLineEdit = qobject_cast<QLineEdit*>(pEditor);
+        if (!pLineEdit->hasAcceptableInput())
         {
-            const QSignalBlocker blkModel(pModel);
-            pModel->setData(idxMessage, strFullHex, Qt::UserRole);
-            pModel->setData(idxMessage, strToolTip, Qt::ToolTipRole);
+            return;
         }
-        // 非法编辑保留原输入，让发送入口给出错误，避免fromHex忽略非法字符。
-        const bool bValidHex = strFullHex.size() == 64
-            && QString::fromLatin1(arrMessage.toHex()).compare(
-                strFullHex, Qt::CaseInsensitive
-            ) == 0;
-        pModel->setData(
-            idxMessage,
-            bValidHex ? strFullHex.left(nDisplayByteCount * 2) : strFullHex,
-            Qt::EditRole
-        );
+
+        // 只替换可见部分，保留原有填充和本次编辑的字节边界。
+        const QString strEditedHex = pLineEdit->text();
+        QString       strFullHex = idxMessage.data(Qt::UserRole).toString();
+        strFullHex.replace(0, strEditedHex.size(), strEditedHex);
+
+        const std::uint32_t u32MessageByteCount = idxMessage.data(Qt::UserRole + 1).toUInt();
+        const QString       strVisibleHex = u32MessageByteCount == 0
+            ? strEditedHex : strMessagePreview(strFullHex, u32MessageByteCount);
+        pModel->setItemData(idxMessage, {
+            {Qt::DisplayRole, strVisibleHex},
+            {Qt::UserRole, strFullHex},
+            {Qt::ToolTipRole, strMessageToolTip(strFullHex, strVisibleHex, u32MessageByteCount)}
+        });
     }
 };
 
@@ -107,7 +158,6 @@ AttackTestMainWindow::AttackTestMainWindow(
       m_pHighRateStopButton(nullptr),
       m_pHighRateStateLabel(nullptr),
       m_pLogEdit(nullptr),
-      m_bRefreshingRecords(false),
       m_bRecordRefreshPending(false)
 {
     setWindowTitle(QStringLiteral("TESLA 攻击测试端"));
@@ -201,8 +251,7 @@ QWidget* AttackTestMainWindow::pCreateDatagramPage()
 
     QLabel* pHintLabel = new QLabel(
         QStringLiteral(
-            "篡改模式双击Message编辑完整32B；已知的尾部补零仅在显示时隐藏；"
-            "重放会原样广播所选数据报。"
+            "篡改模式下双击 Message 可编辑显示的字节。请保持原长度，无需填写补零。悬停可查看完整 32 字节。"
         ),
         pPage
     );
@@ -210,7 +259,8 @@ QWidget* AttackTestMainWindow::pCreateDatagramPage()
     pLayout->addWidget(pHintLabel);
 
     m_pDatagramTable = new QTableWidget(0, 3, pPage);
-    m_pDatagramTable->setItemDelegateForColumn(2, new MessageEditDelegate(m_pDatagramTable));
+    MessageEditDelegate* pMessageDelegate = new MessageEditDelegate(m_pDatagramTable);
+    m_pDatagramTable->setItemDelegateForColumn(2, pMessageDelegate);
     m_pDatagramTable->setHorizontalHeaderLabels({
         QStringLiteral("时间"),
         QStringLiteral("Sender"),
@@ -243,34 +293,18 @@ QWidget* AttackTestMainWindow::pCreateDatagramPage()
         &AttackTestMainWindow::broadcastSelected
     );
     connect(
-        m_pDatagramTable,
-        &QTableWidget::itemChanged,
+        pMessageDelegate,
+        &QAbstractItemDelegate::closeEditor,
         this,
-        [this](QTableWidgetItem* pItem)
+        [this]()
         {
-            if (m_bRefreshingRecords || pItem->column() != 2)
-            {
-                return;
-            }
-
-            QTableWidgetItem* pTimeItem = m_pDatagramTable->item(
-                pItem->row(),
-                0
-            );
-            m_mapEditedMessages.insert(
-                pTimeItem->data(Qt::UserRole).toULongLong(),
-                pItem->data(Qt::UserRole).toString()
-            );
-
+            // 提交和取消编辑都要补上编辑期间到达的记录及有效长度。
             if (m_bRecordRefreshPending)
             {
-                QTimer::singleShot(
-                    0,
-                    this,
-                    &AttackTestMainWindow::refreshRecords
-                );
+                refreshRecords();
             }
-        }
+        },
+        Qt::QueuedConnection
     );
     return pPage;
 }
@@ -343,12 +377,8 @@ QWidget* AttackTestMainWindow::pCreateLogPage()
 
 void AttackTestMainWindow::resetRoundRecords()
 {
-    m_mapEditedMessages.clear();
     m_bRecordRefreshPending = false;
-    m_bRefreshingRecords = true;
-    m_pDatagramTable->clearContents();
     m_pDatagramTable->setRowCount(0);
-    m_bRefreshingRecords = false;
 }
 
 void AttackTestMainWindow::refreshRecords()
@@ -361,12 +391,11 @@ void AttackTestMainWindow::refreshRecords()
         return;
     }
 
-    const QVector<AttackDatagramRecord> vecRecords =
-        m_ctlNetwork.vecRecordSnapshot();
-    const int nRecordCount = static_cast<int>(vecRecords.size());
-    const int nTopRow = m_pDatagramTable->verticalScrollBar()->value();
+    m_bRecordRefreshPending = false;
+    const QVector<AttackDatagramRecord> vecRecords = m_ctlNetwork.vecRecordSnapshot();
+    const int                          nRecordCount = static_cast<int>(vecRecords.size());
+    const int                          nTopRow = m_pDatagramTable->verticalScrollBar()->value();
 
-    m_bRefreshingRecords = true;
     // 缓存满后只移除已淘汰的行，保留其余行及选中状态。
     int nRemovedRows = 0;
     while (nRemovedRows < m_pDatagramTable->rowCount())
@@ -377,7 +406,6 @@ void AttackTestMainWindow::refreshRecords()
         {
             break;
         }
-        m_mapEditedMessages.remove(u64RecordId);
         ++nRemovedRows;
     }
     if (nRemovedRows > 0)
@@ -395,7 +423,7 @@ void AttackTestMainWindow::refreshRecords()
     for (int nRow = nExistingRows; nRow < nRecordCount; ++nRow)
     {
         const AttackDatagramRecord& recDatagram = vecRecords[nRow];
-        QTableWidgetItem* pTimeItem = pReadOnlyItem(
+        QTableWidgetItem*           pTimeItem = pReadOnlyItem(
             QDateTime::fromMSecsSinceEpoch(
                 static_cast<qint64>(
                     recDatagram.u64CaptureTimestampMilliseconds()
@@ -414,52 +442,47 @@ void AttackTestMainWindow::refreshRecords()
         );
     }
 
-    // 切换模式、补齐显示信息或结束延迟刷新时，已有行的 Message 也可能变化。
-    const int nFirstRow = m_bRecordRefreshPending || nExistingRows == nRecordCount
-        ? 0 : nExistingRows;
-    m_bRecordRefreshPending = false;
-    for (int nRow = nFirstRow; nRow < nRecordCount; ++nRow)
+    // 一次刷新可能同时追加报文和补齐旧报文的有效长度。
+    for (int nRow = 0; nRow < nRecordCount; ++nRow)
     {
         const AttackDatagramRecord& recDatagram = vecRecords[nRow];
-        const qulonglong u64RecordId = recDatagram.u64RecordId();
-        const QString strMessage = m_mapEditedMessages.contains(u64RecordId)
-            ? m_mapEditedMessages.value(u64RecordId)
-            : recDatagram.strMessageHex();
-        const QByteArray arrMessage = QByteArray::fromHex(strMessage.toLatin1());
-        const qsizetype nDisplayByteCount = tesla::gui::nMessageDisplayByteCount(
-            arrMessage, recDatagram.u32MessageByteCount()
-        );
-        const bool bValidHex = strMessage.size() == 64
-            && QString::fromLatin1(arrMessage.toHex()).compare(
-                strMessage, Qt::CaseInsensitive
-            ) == 0;
-        QTableWidgetItem* pMessageItem = new QTableWidgetItem(
-            bValidHex ? strMessage.left(nDisplayByteCount * 2) : strMessage
-        );
-        pMessageItem->setData(Qt::UserRole, strMessage);
-        pMessageItem->setData(Qt::UserRole + 1, recDatagram.u32MessageByteCount());
-        pMessageItem->setToolTip(
-            nDisplayByteCount < arrMessage.size()
-                ? QStringLiteral("已隐藏%1B尾部补零；完整Message：%2")
-                    .arg(arrMessage.size() - nDisplayByteCount).arg(strMessage)
-                : recDatagram.u32MessageByteCount() < arrMessage.size()
-                    ? QStringLiteral("填充区存在非零字节，已展开完整Message：%1").arg(strMessage)
-                    : strMessage
-        );
-        if (!m_pMessageConflictButton->isChecked())
+        const std::uint32_t         u32MessageByteCount = recDatagram.u32MessageByteCount();
+        const bool                  bNewRow = nRow >= nExistingRows;
+        QTableWidgetItem*           pMessageItem = bNewRow
+            ? new QTableWidgetItem() : m_pDatagramTable->item(nRow, 2);
+        if (bNewRow)
         {
-            pMessageItem->setFlags(
-                pMessageItem->flags() & ~Qt::ItemIsEditable
-            );
+            pMessageItem->setData(Qt::UserRole, recDatagram.strMessageHex());
+            pMessageItem->setFlags(pMessageItem->flags().setFlag(
+                Qt::ItemIsEditable, m_pMessageConflictButton->isChecked()
+            ));
         }
-        m_pDatagramTable->setItem(nRow, 2, pMessageItem);
+        else if (pMessageItem->data(Qt::UserRole + 1).toUInt() == u32MessageByteCount)
+        {
+            continue;
+        }
+
+        // 已有单元格的 UserRole 保存完整内容，包括用户已提交的编辑。
+        const QString strFullHex = pMessageItem->data(Qt::UserRole).toString();
+        const QString strPreview = strMessagePreview(strFullHex, u32MessageByteCount);
+        pMessageItem->setText(strPreview);
+        pMessageItem->setData(Qt::UserRole + 1, u32MessageByteCount);
+        pMessageItem->setToolTip(strMessageToolTip(strFullHex, strPreview, u32MessageByteCount));
+        if (bNewRow)
+        {
+            m_pDatagramTable->setItem(nRow, 2, pMessageItem);
+        }
     }
-    m_bRefreshingRecords = false;
 }
 
 void AttackTestMainWindow::refreshMode()
 {
-    refreshRecords();
+    const bool bEditable = m_pMessageConflictButton->isChecked();
+    for (int nRow = 0; nRow < m_pDatagramTable->rowCount(); ++nRow)
+    {
+        QTableWidgetItem* pMessageItem = m_pDatagramTable->item(nRow, 2);
+        pMessageItem->setFlags(pMessageItem->flags().setFlag(Qt::ItemIsEditable, bEditable));
+    }
 }
 
 void AttackTestMainWindow::broadcastSelected()

@@ -3,7 +3,6 @@
 #include "AttackTestNetworkController.h"
 
 #include <QMainWindow>
-#include <QHash>
 
 #include <cstdint>
 
@@ -50,7 +49,5 @@ private:
     QPushButton*   m_pHighRateStopButton;
     QLabel*        m_pHighRateStateLabel;
     QPlainTextEdit* m_pLogEdit;
-    QHash<qulonglong, QString> m_mapEditedMessages;
-    bool m_bRefreshingRecords;
     bool m_bRecordRefreshPending;
 };
